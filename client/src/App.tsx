@@ -12,6 +12,7 @@ import KnowledgeGraphPage from '@/pages/KnowledgeGraph'
 import PracticeLabPage from './pages/PracticeLab'
 import DocumentWorkspacePage from './pages/DocumentWorkspace'
 import ProfilePage from '@/pages/Profile'
+import PricingPage from '@/pages/Pricing'
 import { RequireAuth } from '@/routes/RequireAuth'
 
 export default function App() {
@@ -35,6 +36,7 @@ export default function App() {
           <Route path="knowledge-graph" element={<KnowledgeGraphPage />} />
           <Route path="practice-lab" element={<PracticeLabPage />} />
           <Route path="documents/:id" element={<DocumentWorkspacePage />} />
+          <Route path="pricing" element={<PricingPage />} />
           <Route path="profile" element={<ProfilePage />} />
           <Route path="chat" element={<Navigate to="/documents" replace />} />
           <Route path="quiz" element={<Navigate to="/documents" replace />} />

@@ -25,6 +25,24 @@ async function protect(req, res, next) {
 			return res.status(401).json({ message: 'Not authorized' })
 		}
 
+		// Backfill token fields for legacy users created before tokens were introduced.
+		let shouldSave = false
+		if (!Number.isFinite(user.tokens)) {
+			user.tokens = 50
+			shouldSave = true
+		}
+		if (typeof user.plan !== 'string' || !user.plan) {
+			user.plan = 'free'
+			shouldSave = true
+		}
+		if (!Number.isFinite(user.totalTokensUsed)) {
+			user.totalTokensUsed = 0
+			shouldSave = true
+		}
+		if (shouldSave) {
+			await user.save()
+		}
+
 		req.user = user
 		return next()
 	} catch (error) {

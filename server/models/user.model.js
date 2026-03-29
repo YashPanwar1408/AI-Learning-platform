@@ -26,6 +26,21 @@ const userSchema = new mongoose.Schema(
 			minlength: 6,
 			select: false,
 		},
+		tokens: {
+			type: Number,
+			default: 50,
+			min: 0,
+		},
+		plan: {
+			type: String,
+			enum: ['free', 'pro', 'premium'],
+			default: 'free',
+		},
+		totalTokensUsed: {
+			type: Number,
+			default: 0,
+			min: 0,
+		},
 	},
 	{ timestamps: true }
 )

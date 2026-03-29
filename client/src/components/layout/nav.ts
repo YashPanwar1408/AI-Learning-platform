@@ -1,5 +1,5 @@
 import type { LucideIcon } from 'lucide-react'
-import { BarChart3, BookOpen, FileText, LayoutDashboard, Share2, TestTube2, User } from 'lucide-react'
+import { BarChart3, BookOpen, CreditCard, FileText, LayoutDashboard, Share2, TestTube2, User } from 'lucide-react'
 
 export type NavItem = {
 	label: string
@@ -14,6 +14,7 @@ export const navItems: readonly NavItem[] = [
 	{ label: 'Courses', to: '/courses', icon: BookOpen },
 	{ label: 'Knowledge Graph', to: '/knowledge-graph', icon: Share2 },
 	{ label: 'Practice Lab', to: '/practice-lab', icon: TestTube2 },
+	{ label: 'Pricing', to: '/pricing', icon: CreditCard },
 	{ label: 'Profile', to: '/profile', icon: User },
 ] as const
 

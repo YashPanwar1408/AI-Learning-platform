@@ -1,161 +1,150 @@
 # AI Learning Platform — Backend (Server)
 
-This folder contains the **Node.js + Express** backend for the AI Learning Platform (a **MERN stack** application).
+This folder contains the **Node.js + Express** backend.
 
----
+It provides:
 
-## Overview
-
-The backend exposes a REST API for:
-
-- Authentication (JWT)
-- Document upload + processing (PDF extraction)
-- AI services (chat/insights/generation)
-- Quizzes + attempts
-- Flashcards + review
-- Analytics (aggregations + metrics)
-- Progress tracking
-- Courses
+- JWT auth
+- PDF upload + text extraction
+- AI endpoints (Groq)
+- **Token billing** (server-side debit/refund)
+- **Razorpay payments** to buy token packs
 
 Entry point: `server.js`
 
 ---
 
-## Tech stack
+## Quick start
 
-- Node.js
-- Express
-- MongoDB + Mongoose
-- JWT (jsonwebtoken)
-- bcryptjs (password hashing)
-- multer (file uploads)
-- pdf-parse (PDF text extraction)
-- cloudinary (optional: media/file storage)
-- socket.io (real-time capabilities)
-- dotenv (env loading)
+```bash
+npm install
+npm run dev
+```
+
+Default dev URL: `http://localhost:5000`
 
 ---
 
-## Project structure
+## Environment variables (`server/.env`)
 
-- `server.js` — Express app + route wiring + error handling
-- `config/`
-  - `db.js` — DB connection helper
-  - `cloudinary.js` — Cloudinary configuration
-- `routes/` — Express route definitions
-- `controllers/` — Request handlers
-- `models/` — Mongoose models
-- `services/` — Core logic (AI, document text, analytics, spaced repetition, sampling)
-- `middleware/` — auth middleware and other middleware
-- `utils/` — helpers (caching, etc.)
-
----
-
-## Environment variables
-
-The server loads env vars from `server/.env`:
+Minimum required:
 
 ```env
 PORT=5000
-MONGO_URI=mongodb://...
+MONGO_URI=your_mongodb_connection_string
 JWT_SECRET=replace_with_a_long_random_secret
 
-# Optional (Cloudinary)
+# AI (Groq)
+GROQ_API_KEY=your_groq_api_key
+
+# Razorpay (server-side secret)
+RAZORPAY_KEY_ID=rzp_test_...
+RAZORPAY_KEY_SECRET=your_razorpay_secret
+```
+
+Optional:
+
+```env
+# Groq tuning
+GROQ_MODEL=llama-3.3-70b-versatile
+GROQ_TIMEOUT_MS=60000
+
+# Cloudinary (if storing uploads in Cloudinary)
 CLOUDINARY_CLOUD_NAME=...
 CLOUDINARY_API_KEY=...
 CLOUDINARY_API_SECRET=...
 
-# Optional (AI provider)
-AI_API_KEY=...
-```
-
-Notes:
-
-- `PORT` defaults to `5000` if not provided.
-- `MONGO_URI` must point to a valid MongoDB database.
-
----
-
-## Install & run
-
-### Install dependencies
-
-```bash
-npm install
-```
-
-### Run in development
-
-```bash
-npm run dev
-```
-
-### Run in production
-
-```bash
-npm start
+# Logs
+AI_LOG_PROVIDER=true
 ```
 
 ---
 
-## API base & routes
+## Token billing (server-side)
 
-Default base URL (dev): `http://localhost:5000`
+Tokens live on the `users` collection:
 
-Health:
+- `tokens`: remaining balance
+- `plan`: `free | pro | premium`
+- `totalTokensUsed`: cumulative usage
 
-- `GET /api/health`
+New accounts default to **50 tokens**.
 
-Routes mounted in `server.js`:
+Charging logic:
 
-- `/api/auth` — auth routes
-- `/api/documents` — documents routes
-- `/api/chat` — chat routes
-- `/api/quiz` — quiz routes
-- `/api/flashcards` — flashcards routes
-- `/api/analytics` — analytics routes
-- `/api/progress` — progress routes
-- `/api/ai` — AI routes
-- `/api/courses` — course routes
+- Centralized ledger service: `services/tokenLedger.service.js`
+  - `debitTokens()` does an atomic `tokens >= cost` check
+  - `creditTokens()` refunds on failure
+- Costs are defined in: `utils/tokenCosts.js`
+- After a debit/refund, controllers store the new values in `res.locals` and `server.js` appends these to JSON object responses:
+  - `tokensRemaining`
+  - `plan`
+  - `totalTokensUsed`
 
-To see exact endpoints and payloads:
+### Token costs
 
-- Check `routes/*.routes.js`
-- Check paired files in `controllers/*.controller.js`
+Fixed costs:
+
+- chat: 2
+- summary: 5 (cache miss only)
+- explain: 3 (cache miss only)
+- studyPlan: 5 (cache miss only)
+- knowledgeGraph: 8
+- practiceLab: 10
+- performanceAnalysis: 5
+- courseFromDocument: 20
+
+Variable costs:
+
+- quiz: `3 + ceil((questions − 5) / 5)`
+- flashcards: `3 + ceil((cards − 12) / 10)`
+- customCourse: `3 + 2 × modules`
+
+### Insufficient tokens
+
+If the user doesn’t have enough tokens, the API returns `402`:
+
+```json
+{
+  "message": "Insufficient tokens",
+  "requiredTokens": 5,
+  "currentTokens": 2,
+  "action": "summary"
+}
+```
 
 ---
 
-## Error handling
+## Payments (Razorpay)
 
-The server includes a global error handler that:
+Token packs are defined in `services/razorpay.service.js`.
 
-- Returns `400` for invalid JSON bodies
-- Returns `400` for non-PDF uploads (when enforced)
-- Returns `413` for file-size limit errors
-- Returns `500` for unexpected errors
+Routes (all protected by JWT):
 
----
+- `POST /api/payment/create-order`
+  - body: `{ "planType": "starter" | "pro" | "premium" }`
+  - returns: `{ orderId, amount, currency, tokensAdded, planType }`
 
-## Database
-
-MongoDB is accessed via Mongoose models in `models/`.
-
-Typical collections include (names may vary by model):
-
-- users
-- documents
-- chats
-- quizzes / quiz attempts
-- flashcards
-- analytics
-- progress
-- courses
+- `POST /api/payment/verify`
+  - body: `{ razorpay_order_id, razorpay_payment_id, razorpay_signature }`
+  - verifies HMAC on the server and credits tokens
 
 ---
 
-## Deployment notes
+## Main route groups
 
-- Use MongoDB Atlas for managed MongoDB.
-- Set environment variables on your hosting provider.
-- Consider placing the API behind a reverse proxy (Nginx) if serving both client and server together.
-- Ensure CORS configuration allows your client origin (especially if frontend is deployed separately).
+- `/api/auth` — auth
+- `/api/payment` — Razorpay token packs
+- `/api/documents` — uploads + documents
+- `/api/chat` — document chat
+- `/api/quiz` — quiz generation + submissions
+- `/api/flashcards` — flashcard generation + reviews
+- `/api/ai` — summary/explain/study plan/knowledge graph/practice lab/performance analysis
+
+---
+
+## Production notes
+
+- Keep `RAZORPAY_KEY_SECRET`, `JWT_SECRET`, and `GROQ_API_KEY` private.
+- Point `MONGO_URI` to MongoDB Atlas in production.
+- Configure CORS according to your deployment (client origin).

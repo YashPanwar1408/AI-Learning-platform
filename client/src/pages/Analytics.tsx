@@ -121,7 +121,7 @@ export default function AnalyticsPage() {
 		const first = a.slice(0, mid)
 		const second = a.slice(mid)
 		const avg = (arr: typeof a) => (arr.length ? arr.reduce((s, x) => s + x.averagePercentage, 0) / arr.length : 0)
-		const d = Math.round(avg(second as any) - avg(first as any))
+		const d = Math.round(avg(second) - avg(first))
 		return { direction: d >= 0 ? ('up' as const) : ('down' as const), delta: Math.abs(d) }
 	}, [analytics])
 

@@ -7,6 +7,9 @@ const { getDocumentTextForUser } = require('../services/documentText.service')
 const { makeKey, getCachedAiResponse, setCachedAiResponse } = require('../utils/aiResponseCache')
 const { buildStratifiedSample, buildTopicContext } = require('../services/textSampling.service')
 const { calculateAnalyticsForUser } = require('../services/analytics.service')
+const { debitTokens, creditTokens } = require('../services/tokenLedger.service')
+const { setTokenLocals } = require('../utils/tokenLocals')
+const { TOKEN_COSTS, costForCustomCourse } = require('../utils/tokenCosts')
 
 function getProviderMessage(error) {
 	const raw = typeof error?.message === 'string' ? error.message : ''
@@ -36,6 +39,70 @@ function deriveKeyPointsFromContent(content) {
 		.map((s) => s.trim())
 		.filter((s) => s.length >= 12)
 	return sentences.slice(0, 6)
+}
+
+function enforceBulletSummaryMarkdown(markdown) {
+	const raw = typeof markdown === 'string' ? markdown : ''
+	const trimmed = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
+	if (!trimmed) return ''
+
+	const lines = trimmed.split('\n')
+	const out = []
+	let paragraphLines = []
+
+	function pushParagraphAsBullets() {
+		if (!paragraphLines.length) return
+		const paragraph = paragraphLines.join(' ').replace(/\s+/g, ' ').trim()
+		paragraphLines = []
+		if (!paragraph) return
+		const sentences = paragraph.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [paragraph]
+		for (const s of sentences) {
+			const bullet = String(s || '').trim()
+			if (!bullet) continue
+			out.push(`- ${bullet}`)
+		}
+	}
+
+	for (const line of lines) {
+		const t = String(line || '')
+		if (!t.trim()) {
+			pushParagraphAsBullets()
+			out.push('')
+			continue
+		}
+
+		if (/^#{1,6}\s+/.test(t.trim())) {
+			pushParagraphAsBullets()
+			out.push(t.trim())
+			continue
+		}
+
+		const bulletMatch = t.match(/^(\s*)[-*\u2022]\s+(.*)$/)
+		if (bulletMatch) {
+			pushParagraphAsBullets()
+			const indent = bulletMatch[1] || ''
+			const body = String(bulletMatch[2] || '').trim()
+			if (body) out.push(`${indent}- ${body}`)
+			continue
+		}
+
+		const numberedMatch = t.match(/^(\s*)\d+\.\s+(.*)$/)
+		if (numberedMatch) {
+			pushParagraphAsBullets()
+			const indent = numberedMatch[1] || ''
+			const body = String(numberedMatch[2] || '').trim()
+			if (body) out.push(`${indent}- ${body}`)
+			continue
+		}
+
+		paragraphLines.push(t.trim())
+	}
+	pushParagraphAsBullets()
+
+	const flattened = out.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+	if (!flattened) return ''
+	if (/^##\s+/m.test(flattened)) return flattened
+	return `## Overview\n${flattened}`
 }
 
 function normalizeCourse(payload, opts = {}) {
@@ -710,6 +777,7 @@ function normalizePerformanceAnalysis(payload) {
 }
 
 async function generateSummary(req, res) {
+	let chargedTokens = 0
 	try {
 		const { documentId } = req.body || {}
 		if (!documentId || typeof documentId !== 'string') {
@@ -724,12 +792,19 @@ async function generateSummary(req, res) {
 			documentId,
 			documentUpdatedAt: doc.updatedAt,
 			action: 'summary',
-			promptOrTopic: 'default_v2_bullets',
+			promptOrTopic: 'default_v3_bullets_strict',
 			format: 'markdown',
 		})
 		const cached = getCachedAiResponse(cacheKey)
 		if (typeof cached === 'string' && cached.trim()) {
 			return res.status(200).json({ summary: cached })
+		}
+
+		const charged = await debitTokens({ userId: req.user._id, cost: TOKEN_COSTS.summary, action: 'summary' })
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
 		}
 
 		const fullText = await getDocumentTextForUser({ userId: req.user._id, documentId, maxChars: 220000 })
@@ -772,12 +847,28 @@ async function generateSummary(req, res) {
 		].join('\n')
 
 		const summary = await generateAiResponse({ task: 'summary', message, documentText, maxTokens: 2000, outputFormat: 'markdown' })
-		const out = typeof summary === 'string' ? summary : ''
+		const rawOut = typeof summary === 'string' ? summary : ''
+		const out = enforceBulletSummaryMarkdown(rawOut)
 		if (out.trim()) setCachedAiResponse(cacheKey, out)
 		return res.status(200).json({ summary: out })
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (summary):', e)
+			}
+		}
+
 		console.error('[ai] Summary error:', error)
 		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const msg = stripUpgradeLink(getProviderMessage(error)) || 'Request failed'
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(msg) : undefined
@@ -792,6 +883,7 @@ async function generateSummary(req, res) {
 }
 
 async function explainConcept(req, res) {
+	let chargedTokens = 0
 	try {
 		const { documentId, topic } = req.body || {}
 		if (!documentId || typeof documentId !== 'string') {
@@ -816,6 +908,13 @@ async function explainConcept(req, res) {
 		const cached = getCachedAiResponse(cacheKey)
 		if (typeof cached === 'string' && cached.trim()) {
 			return res.status(200).json({ explanation: cached })
+		}
+
+		const charged = await debitTokens({ userId: req.user._id, cost: TOKEN_COSTS.explain, action: 'explain' })
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
 		}
 
 		const fullText = await getDocumentTextForUser({ userId: req.user._id, documentId, maxChars: 220000 })
@@ -848,8 +947,23 @@ async function explainConcept(req, res) {
 		if (out.trim()) setCachedAiResponse(cacheKey, out)
 		return res.status(200).json({ explanation: out })
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (explain):', e)
+			}
+		}
+
 		console.error('[ai] Explain error:', error)
 		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const msg = stripUpgradeLink(getProviderMessage(error)) || 'Request failed'
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(msg) : undefined
@@ -864,6 +978,7 @@ async function explainConcept(req, res) {
 }
 
 async function generateStudyPlan(req, res) {
+	let chargedTokens = 0
 	try {
 		const { documentId } = req.body || {}
 		if (!documentId || typeof documentId !== 'string') {
@@ -884,6 +999,13 @@ async function generateStudyPlan(req, res) {
 		const cached = getCachedAiResponse(cacheKey)
 		if (cached && typeof cached === 'object') {
 			return res.status(200).json(cached)
+		}
+
+		const charged = await debitTokens({ userId: req.user._id, cost: TOKEN_COSTS.studyPlan, action: 'studyPlan' })
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
 		}
 
 		const fullText = await getDocumentTextForUser({ userId: req.user._id, documentId, maxChars: 220000 })
@@ -924,12 +1046,40 @@ async function generateStudyPlan(req, res) {
 			parsed = repaired
 			normalized = normalizeStudyPlan(parsed)
 		}
-		if (!normalized) return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		if (!normalized) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (studyPlan invalid format):', e)
+				}
+			}
+			return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		}
 		setCachedAiResponse(cacheKey, normalized)
 		return res.status(200).json(normalized)
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (studyPlan):', e)
+			}
+		}
+
 		console.error('[ai] StudyPlan error:', error)
 		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const msg = stripUpgradeLink(getProviderMessage(error)) || 'Request failed'
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(msg) : undefined
@@ -944,6 +1094,7 @@ async function generateStudyPlan(req, res) {
 }
 
 async function generateCourse(req, res) {
+	let chargedTokens = 0
 	try {
 		const { documentId } = req.body || {}
 		if (!documentId || typeof documentId !== 'string') {
@@ -952,6 +1103,13 @@ async function generateCourse(req, res) {
 
 		const doc = await Document.findOne({ _id: documentId, userId: req.user._id }).select('_id title').lean()
 		if (!doc) return res.status(404).json({ message: 'Document not found' })
+
+		const charged = await debitTokens({ userId: req.user._id, cost: TOKEN_COSTS.courseFromDocument, action: 'course' })
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
+		}
 
 		const fullText = await getDocumentTextForUser({ userId: req.user._id, documentId, maxChars: 220000 })
 		const documentText = buildStratifiedSample(fullText, { budgetChars: 9000, segments: 6 })
@@ -1181,8 +1339,23 @@ async function generateCourse(req, res) {
 			modules: builtModules,
 		})
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (course):', e)
+			}
+		}
+
 		console.error('[ai] Course error:', error)
 		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const msg = stripUpgradeLink(getProviderMessage(error)) || 'Request failed'
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(msg) : undefined
@@ -1196,6 +1369,7 @@ async function generateCourse(req, res) {
 }
 
 async function generateCustomCourse(req, res) {
+	let chargedTokens = 0
 	try {
 		const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : ''
 		const title = typeof req.body?.title === 'string' ? req.body.title.trim() : ''
@@ -1207,113 +1381,227 @@ async function generateCustomCourse(req, res) {
 		if (!description) return res.status(400).json({ message: 'description is required' })
 		if (chapters.length < 3) return res.status(400).json({ message: 'chapters must include at least 3 items' })
 
-		const message = [
-			'You are an expert course creator.',
-			'Create a complete, in-depth set of NOTES structured as a course for the given TOPIC using the provided course settings.',
-			'You MAY use general knowledge (this is not tied to a PDF).',
-			'',
-			'Course settings:',
-			`- TOPIC: ${topic}`,
-			`- COURSE_TITLE: ${title}`,
-			`- COURSE_DESCRIPTION: ${description}`,
-			`- CHAPTERS (in order): ${chapters.join(' | ')}`,
-			'',
-			'Requirements:',
-			'1. Use the chapter list as the module titles (same order).',
-			'2. Each module must contain 3-4 lessons (avoid too many lessons to prevent truncation).',
-			'3. Each lesson content must be detailed notes and include: concept explanation, step-by-step breakdown, use cases, and common mistakes.',
-			'4. Provide a few real-world examples as an array in "examples".',
-			'5. Provide 3-8 bullet takeaways in "key_points".',
-			'6. When applicable, include formulas and use LaTeX in the content (e.g. $O(n)$, $$a^2+b^2=c^2$$).',
-			'7. Keep it teachable and structured like a book/course.',
-			'',
-			'Output format (STRICT JSON only; no markdown; no backticks; no extra keys):',
-			'{',
-			'  "course_title": "",',
-			'  "description": "",',
-			'  "modules": [',
-			'    {',
-			'      "module_title": "",',
-			'      "lessons": [',
-			'        { "lesson_title": "", "content": "", "examples": [], "key_points": [], "common_mistakes": [] }',
-			'      ]',
-			'    }',
-			'  ]',
-			'}',
-		].join('\n')
+		const maxModules = Math.min(12, chapters.length)
+		const moduleTitles = chapters.slice(0, maxModules)
+		const lessonTitles = ['Overview', 'Deep dive', 'Examples & mistakes']
 
-		const raw = await generateGrokResponse({ message, documentText: '', maxTokens: 3200, outputFormat: 'json' })
-		let parsed = extractJson(raw)
-		let normalized = normalizeCourse(parsed, { maxModules: Math.min(12, chapters.length), maxLessons: 5, maxKeyPoints: 12 })
-		if (!normalized) {
-			const repaired = await repairJsonWithModel(raw)
-			parsed = repaired
-			normalized = normalizeCourse(parsed, { maxModules: Math.min(12, chapters.length), maxLessons: 5, maxKeyPoints: 12 })
-		}
-		if (!normalized) {
-			const fallbackModules = chapters.slice(0, 12).map((chapterTitle) => ({
-				module_title: chapterTitle,
-				lessons: [
-					{
-						lesson_title: 'Overview',
-						content: `# ${chapterTitle}\n\nNotes generation failed for this section. Please try again.`,
-						key_points: ['Try generating again'],
-						examples: [],
-						common_mistakes: [],
-					},
-					{
-						lesson_title: 'Deep dive',
-						content: 'Notes generation failed. Please try again.',
-						key_points: ['Try generating again'],
-						examples: [],
-						common_mistakes: [],
-					},
-					{
-						lesson_title: 'Examples & mistakes',
-						content: 'Notes generation failed. Please try again.',
-						key_points: ['Try generating again'],
-						examples: [],
-						common_mistakes: [],
-					},
-				],
-			}))
-
-			const created = await Course.create({
-				userId: req.user._id,
-				source: { documentId: null, documentTitle: null, topic },
-				description,
-				course_title: title,
-				modules: fallbackModules,
-			})
-
-			await logActivity(req.user._id, {
-				type: 'course_generated',
-				label: `Generated course: ${title}`,
-				meta: { courseId: String(created._id), topic },
-			})
-
-			return res.status(201).json({
-				courseId: created._id,
-				course_title: title,
-				description,
-				modules: fallbackModules,
-			})
+		const charged = await debitTokens({
+			userId: req.user._id,
+			cost: costForCustomCourse(moduleTitles.length),
+			action: 'customCourse',
+		})
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
 		}
 
-		// Force module titles to follow chapters if we can.
-		const patchedModules = chapters
-			.slice(0, normalized.modules.length)
-			.map((chapterTitle, idx) => ({
-				module_title: chapterTitle,
-				lessons: normalized.modules[idx].lessons,
-			}))
+		const toStringList = (value) => {
+			if (Array.isArray(value)) return value.map((x) => String(x ?? '').trim()).filter(Boolean)
+			if (typeof value === 'string') {
+				return value
+					.split(/\r?\n|,|;|\u2022|\u2023|\u25E6|\u2043|\u2219|\t+/g)
+					.map((x) => x.trim())
+					.filter(Boolean)
+			}
+			return []
+		}
+
+		const normalizeLesson = (payload, { fallbackTitle, rawText }) => {
+			const obj = payload && typeof payload === 'object' ? payload : {}
+			const lesson_title =
+				typeof obj.lesson_title === 'string'
+					? obj.lesson_title.trim()
+					: typeof obj.title === 'string'
+						? obj.title.trim()
+						: fallbackTitle
+			let content = typeof obj.content === 'string' ? obj.content.trim() : ''
+			if (!content && typeof rawText === 'string') content = rawText.trim()
+			let key_points = toStringList(obj.key_points ?? obj.keyPoints).slice(0, 12)
+			if (!key_points.length) key_points = deriveKeyPointsFromContent(content).slice(0, 12)
+			const examples = toStringList(obj.examples ?? obj.example).slice(0, 8)
+			const common_mistakes = toStringList(obj.common_mistakes ?? obj.commonMistakes ?? obj.mistakes).slice(0, 8)
+			if (!lesson_title || !content || !key_points.length) return null
+			return { lesson_title, content, key_points, examples, common_mistakes }
+		}
+
+		async function buildLesson({ moduleTitle, lessonTitle }) {
+			const lessonPrompt = [
+				'You are a world-class educator and textbook author.',
+				'Write ONE lesson worth of in-depth notes for the specified course lesson.',
+				'You MAY use general knowledge (this is not tied to a PDF).',
+				'',
+				'Course settings:',
+				`- TOPIC: ${topic}`,
+				`- COURSE_TITLE: ${title}`,
+				`- COURSE_DESCRIPTION: ${description}`,
+				`- MODULE_TITLE: ${moduleTitle}`,
+				`- LESSON_TITLE: ${lessonTitle}`,
+				'',
+				'Requirements:',
+				'- content must be detailed notes (Markdown allowed inside the JSON string).',
+				'- Include: deep explanation, step-by-step breakdown, use cases, and common mistakes.',
+				'- Add 2–5 real-world examples ("examples" array).',
+				'- Add 4–10 takeaways ("key_points" array).',
+				'- Add 3–8 pitfalls ("common_mistakes" array).',
+				'- When applicable, include formulas and use LaTeX like $O(n)$ or $$a^2+b^2=c^2$$.',
+				'- Keep content about 300–550 words (to avoid truncation).',
+				'',
+				'OUTPUT FORMAT (STRICT JSON ONLY — NO TEXT OUTSIDE JSON):',
+				'{',
+				'  "lesson_title": "",',
+				'  "content": "",',
+				'  "examples": [],',
+				'  "key_points": [],',
+				'  "common_mistakes": []',
+				'}',
+			].join('\n')
+
+			const lessonRaw = await generateGrokResponse({ message: lessonPrompt, documentText: '', maxTokens: 1700, outputFormat: 'json' })
+			let lessonParsed = extractJson(lessonRaw)
+			let lesson = normalizeLesson(lessonParsed, { fallbackTitle: lessonTitle, rawText: lessonRaw })
+			if (!lesson) {
+				const repaired = await repairJsonWithModel(lessonRaw, {
+					schemaHint:
+						'{"lesson_title":"string","content":"string","examples":["string"],"key_points":["string"],"common_mistakes":["string"]}',
+				})
+				lessonParsed = repaired
+				lesson = normalizeLesson(lessonParsed, { fallbackTitle: lessonTitle, rawText: lessonRaw })
+			}
+			if (!lesson) {
+				const markdownPrompt = [
+					'You are a world-class educator and textbook author.',
+					'Write detailed lesson notes in Markdown (NOT JSON).',
+					'You MAY use general knowledge (this is not tied to a PDF).',
+					'Include: deep explanation, step-by-step breakdown, use cases, and common mistakes.',
+					'Length: 400–800 words.',
+					'',
+					`TOPIC: ${topic}`,
+					`COURSE_TITLE: ${title}`,
+					`COURSE_DESCRIPTION: ${description}`,
+					`MODULE_TITLE: ${moduleTitle}`,
+					`LESSON_TITLE: ${lessonTitle}`,
+				].join('\n')
+				const markdown = await generateGrokResponse({ message: markdownPrompt, documentText: '', maxTokens: 1300, outputFormat: 'markdown' })
+				const content = typeof markdown === 'string' && markdown.trim() ? markdown.trim() : 'Lesson generation failed.'
+				const key_points = deriveKeyPointsFromContent(content).slice(0, 12)
+				return {
+					lesson_title: lessonTitle,
+					content,
+					key_points: key_points.length ? key_points : ['Key takeaway'],
+					examples: [],
+					common_mistakes: [],
+				}
+			}
+			return { ...lesson, lesson_title: lessonTitle }
+		}
+
+		async function buildModule(moduleTitle) {
+			const modulePrompt = [
+				'You are an expert course creator and textbook author.',
+				'Create ONE course module as detailed notes for the given topic and settings.',
+				'You MAY use general knowledge (this is not tied to a PDF).',
+				'',
+				'Course settings:',
+				`- TOPIC: ${topic}`,
+				`- COURSE_TITLE: ${title}`,
+				`- COURSE_DESCRIPTION: ${description}`,
+				`- MODULE_TITLE (MUST match exactly): ${moduleTitle}`,
+				'',
+				'Rules:',
+				`- Create EXACTLY ${lessonTitles.length} lessons with these titles in this order: ${lessonTitles.join(' | ')}`,
+				'- Each lesson must include: lesson_title, content, examples, key_points, common_mistakes.',
+				'- content must be detailed notes (Markdown allowed inside the JSON string).',
+				'- Keep each lesson content about 250–450 words to avoid truncation.',
+				'- Use LaTeX for formulas where applicable ($...$ / $$...$$).',
+				'',
+				'OUTPUT FORMAT (STRICT JSON ONLY — NO TEXT OUTSIDE JSON):',
+				'{',
+				'  "module_title": "",',
+				'  "lessons": [',
+				'    { "lesson_title": "Overview", "content": "", "examples": [], "key_points": [], "common_mistakes": [] }',
+				'  ]',
+				'}',
+			].join('\n')
+
+			try {
+				const raw = await generateGrokResponse({ message: modulePrompt, documentText: '', maxTokens: 2200, outputFormat: 'json' })
+				let parsed = extractJson(raw)
+				if (!parsed) {
+					const repaired = await repairJsonWithModel(raw, {
+						schemaHint:
+							'{"module_title":"string","lessons":[{"lesson_title":"string","content":"string","examples":["string"],"key_points":["string"],"common_mistakes":["string"]}]}',
+					})
+					parsed = repaired
+				}
+
+				const moduleCandidate = (() => {
+					if (!parsed || typeof parsed !== 'object') return null
+					if (Array.isArray(parsed.modules) && parsed.modules[0] && typeof parsed.modules[0] === 'object') return parsed.modules[0]
+					if (parsed.module && typeof parsed.module === 'object') return parsed.module
+					if (Array.isArray(parsed.lessons)) return parsed
+					return null
+				})()
+
+				if (moduleCandidate && typeof moduleCandidate === 'object') {
+					const normalized = normalizeCourse(
+						{ course_title: title || 'Course', description, modules: [{ ...moduleCandidate, module_title: moduleTitle }] },
+						{ maxModules: 1, maxLessons: lessonTitles.length, maxKeyPoints: 12, maxListItems: 10 }
+					)
+					const m = normalized?.modules?.[0]
+					if (m && Array.isArray(m.lessons) && m.lessons.length >= lessonTitles.length) {
+						const patchedLessons = lessonTitles.map((lt, idx) => ({ ...m.lessons[idx], lesson_title: lt }))
+						return { module_title: moduleTitle, lessons: patchedLessons }
+					}
+				}
+			} catch {
+				// Fall back to per-lesson generation.
+			}
+
+			const lessons = []
+			for (const lt of lessonTitles) {
+				lessons.push(await buildLesson({ moduleTitle, lessonTitle: lt }))
+			}
+			return { module_title: moduleTitle, lessons }
+		}
+
+		async function mapWithConcurrency(items, concurrency, mapper) {
+			const results = new Array(items.length)
+			let nextIdx = 0
+			const workerCount = Math.max(1, Math.min(concurrency, items.length))
+			const workers = Array.from({ length: workerCount }, async () => {
+				while (nextIdx < items.length) {
+					const current = nextIdx
+					nextIdx += 1
+					results[current] = await mapper(items[current], current)
+				}
+			})
+			await Promise.all(workers)
+			return results
+		}
+
+		const builtModules = (await mapWithConcurrency(moduleTitles, 2, async (m) => buildModule(m))).filter(Boolean)
+		if (!builtModules.length) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (customCourse invalid format):', e)
+				}
+			}
+			return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		}
 
 		const created = await Course.create({
 			userId: req.user._id,
 			source: { documentId: null, documentTitle: null, topic },
 			description,
 			course_title: title,
-			modules: patchedModules,
+			modules: builtModules,
 		})
 
 		await logActivity(req.user._id, {
@@ -1326,11 +1614,26 @@ async function generateCustomCourse(req, res) {
 			courseId: created._id,
 			course_title: title,
 			description,
-			modules: patchedModules,
+			modules: builtModules,
 		})
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (customCourse):', e)
+			}
+		}
+
 		console.error('[ai] CustomCourse error:', error)
 		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const msg = stripUpgradeLink(getProviderMessage(error)) || 'Request failed'
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(msg) : undefined
@@ -1344,6 +1647,7 @@ async function generateCustomCourse(req, res) {
 }
 
 async function generatePracticeLab(req, res) {
+	let chargedTokens = 0
 	try {
 		const { documentId } = req.body || {}
 		if (!documentId || typeof documentId !== 'string') {
@@ -1352,6 +1656,13 @@ async function generatePracticeLab(req, res) {
 
 		const doc = await Document.findOne({ _id: documentId, userId: req.user._id }).select('_id title').lean()
 		if (!doc) return res.status(404).json({ message: 'Document not found' })
+
+		const charged = await debitTokens({ userId: req.user._id, cost: TOKEN_COSTS.practiceLab, action: 'practiceLab' })
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
+		}
 
 		const fullText = await getDocumentTextForUser({ userId: req.user._id, documentId, maxChars: 300000 })
 		const documentText = buildStratifiedSample(fullText, { budgetChars: 12000, segments: 6 })
@@ -1399,7 +1710,20 @@ async function generatePracticeLab(req, res) {
 			parsed = repaired
 			normalized = normalizePracticeLab(parsed)
 		}
-		if (!normalized) return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		if (!normalized) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (practiceLab invalid format):', e)
+				}
+			}
+			return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		}
 
 		await logActivity(req.user._id, {
 			type: 'knowledge_graph_generated',
@@ -1409,8 +1733,23 @@ async function generatePracticeLab(req, res) {
 
 		return res.status(200).json(normalized)
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (practiceLab):', e)
+			}
+		}
+
 		console.error('[ai] PracticeLab error:', error)
 		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const msg = stripUpgradeLink(getProviderMessage(error)) || 'Request failed'
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(msg) : undefined
@@ -1425,6 +1764,7 @@ async function generatePracticeLab(req, res) {
 }
 
 async function generateKnowledgeGraph(req, res) {
+	let chargedTokens = 0
 	try {
 		const { documentId } = req.body || {}
 		if (!documentId || typeof documentId !== 'string') {
@@ -1433,6 +1773,13 @@ async function generateKnowledgeGraph(req, res) {
 
 		const doc = await Document.findOne({ _id: documentId, userId: req.user._id }).select('_id title').lean()
 		if (!doc) return res.status(404).json({ message: 'Document not found' })
+
+		const charged = await debitTokens({ userId: req.user._id, cost: TOKEN_COSTS.knowledgeGraph, action: 'knowledgeGraph' })
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
+		}
 
 		const fullText = await getDocumentTextForUser({ userId: req.user._id, documentId, maxChars: 220000 })
 		const documentText = buildStratifiedSample(fullText, { budgetChars: 9000, segments: 6 })
@@ -1476,11 +1823,39 @@ async function generateKnowledgeGraph(req, res) {
 			parsed = repaired
 			normalized = normalizeKnowledgeGraph(parsed)
 		}
-		if (!normalized) return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		if (!normalized) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (knowledgeGraph invalid format):', e)
+				}
+			}
+			return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		}
 		return res.status(200).json(normalized)
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (knowledgeGraph):', e)
+			}
+		}
+
 		console.error('[ai] KnowledgeGraph error:', error)
 		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const msg = stripUpgradeLink(getProviderMessage(error)) || 'Request failed'
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(msg) : undefined
@@ -1495,8 +1870,17 @@ async function generateKnowledgeGraph(req, res) {
 }
 
 async function performanceAnalysis(req, res) {
+	let chargedTokens = 0
 	try {
 		const days = clampInt(req.body?.days, { min: 7, max: 365, fallback: 30 })
+
+		const charged = await debitTokens({ userId: req.user._id, cost: TOKEN_COSTS.performanceAnalysis, action: 'performanceAnalysis' })
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
+		}
+
 		const analytics = await calculateAnalyticsForUser(req.user._id, { days })
 		const topicStats = Array.isArray(analytics?.topicStats) ? analytics.topicStats : []
 
@@ -1641,11 +2025,39 @@ async function performanceAnalysis(req, res) {
 			parsed = repaired
 			normalized = normalizePerformanceAnalysis(parsed)
 		}
-		if (!normalized) return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		if (!normalized) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (performanceAnalysis invalid format):', e)
+				}
+			}
+			return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
+		}
 		return res.status(200).json(normalized)
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (performanceAnalysis):', e)
+			}
+		}
+
 		console.error('[ai] PerformanceAnalysis error:', error)
 		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const msg = stripUpgradeLink(getProviderMessage(error)) || 'Request failed'
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(msg) : undefined

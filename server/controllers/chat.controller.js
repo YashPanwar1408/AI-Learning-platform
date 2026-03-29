@@ -3,6 +3,9 @@ const Chat = require('../models/chat.model')
 const Document = require('../models/document.model')
 const { getDocumentTextForUser } = require('../services/documentText.service')
 const { buildStratifiedSample, buildTopicContext } = require('../services/textSampling.service')
+const { debitTokens, creditTokens } = require('../services/tokenLedger.service')
+const { setTokenLocals } = require('../utils/tokenLocals')
+const { TOKEN_COSTS } = require('../utils/tokenCosts')
 
 function getProviderMessage(error) {
 	const raw = typeof error?.message === 'string' ? error.message : ''
@@ -56,6 +59,7 @@ async function getChatHistory(req, res) {
 }
 
 async function chat(req, res) {
+	let chargedTokens = 0
 	try {
 		const { message, documentId } = req.body || {}
 		if (!message || typeof message !== 'string' || message.trim().length === 0) {
@@ -68,6 +72,13 @@ async function chat(req, res) {
 		const doc = await Document.findOne({ _id: documentId, userId: req.user._id }).select('_id title').lean()
 		if (!doc) {
 			return res.status(404).json({ message: 'Document not found' })
+		}
+
+		const charged = await debitTokens({ userId: req.user._id, cost: TOKEN_COSTS.chat, action: 'chat' })
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
 		}
 
 		const trimmedMessage = message.trim()
@@ -96,6 +107,23 @@ async function chat(req, res) {
 
 		return res.status(200).json({ response: assistantText })
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (chat):', e)
+			}
+		}
+
+		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
+
 		const msg = error?.message || ''
 		if (typeof error?.status === 'number' && error.status === 404) {
 			return res.status(404).json({ message: msg || 'Not found' })

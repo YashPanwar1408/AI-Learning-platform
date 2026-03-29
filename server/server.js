@@ -15,6 +15,7 @@ const progressRoutes = require('./routes/progress.routes')
 const aiRoutes = require('./routes/ai.routes')
 const courseRoutes = require('./routes/course.routes')
 const activityRoutes = require('./routes/activity.routes')
+const paymentRoutes = require('./routes/payment.routes')
 
 dotenv.config({ path: path.join(__dirname, '.env'), quiet: true })
 
@@ -28,11 +29,31 @@ app.disable('x-powered-by')
 app.use(cors())
 app.use(express.json({ limit: '2mb' }))
 
+// If a request charged/refunded tokens, expose the updated balance in responses.
+// This is safe because we only append fields to JSON *object* responses.
+app.use((req, res, next) => {
+	const originalJson = res.json.bind(res)
+	res.json = (body) => {
+		const tokensRemaining = res.locals?.tokensRemaining
+		if (Number.isFinite(tokensRemaining) && body && typeof body === 'object' && !Array.isArray(body)) {
+			const plan = res.locals?.plan
+			const totalTokensUsed = res.locals?.totalTokensUsed
+			const extra = { tokensRemaining: Number(tokensRemaining) }
+			if (typeof plan === 'string' && plan) extra.plan = plan
+			if (Number.isFinite(totalTokensUsed)) extra.totalTokensUsed = Number(totalTokensUsed)
+			return originalJson({ ...body, ...extra })
+		}
+		return originalJson(body)
+	}
+	return next()
+})
+
 app.get('/api/health', (req, res) => {
 	res.status(200).json({ status: 'ok', uptime: process.uptime() })
 })
 
 app.use('/api/auth', authRoutes)
+app.use('/api/payment', paymentRoutes)
 app.use('/api/documents', documentRoutes)
 app.use('/api/chat', chatRoutes)
 app.use('/api/quiz', quizRoutes)

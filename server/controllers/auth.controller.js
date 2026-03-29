@@ -18,6 +18,9 @@ function sanitizeUser(userDoc) {
 		id: userDoc._id,
 		name: userDoc.name,
 		email: userDoc.email,
+		tokens: Number.isFinite(userDoc.tokens) ? userDoc.tokens : 50,
+		plan: typeof userDoc.plan === 'string' && userDoc.plan ? userDoc.plan : 'free',
+		totalTokensUsed: Number.isFinite(userDoc.totalTokensUsed) ? userDoc.totalTokensUsed : 0,
 	}
 }
 

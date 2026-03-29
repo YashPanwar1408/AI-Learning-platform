@@ -1,6 +1,6 @@
 import axios from 'axios'
 
-import { loadAuthState } from './authStorage'
+import { loadAuthState, syncAuthFromServerTokens } from './authStorage'
 
 function getApiBaseUrl() {
 	const envUrl = (import.meta.env.VITE_API_URL as string | undefined) || ''
@@ -33,3 +33,14 @@ api.interceptors.request.use((config) => {
 	}
 	return config
 })
+
+api.interceptors.response.use(
+	(response) => {
+		syncAuthFromServerTokens(response?.data)
+		return response
+	},
+	(error) => {
+		syncAuthFromServerTokens(error?.response?.data)
+		return Promise.reject(error)
+	}
+)

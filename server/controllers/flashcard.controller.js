@@ -5,6 +5,9 @@ const Document = require('../models/document.model')
 const { getDocumentTextForUser } = require('../services/documentText.service')
 const { buildStratifiedSample } = require('../services/textSampling.service')
 const { logActivity } = require('../utils/activity')
+const { debitTokens, creditTokens } = require('../services/tokenLedger.service')
+const { setTokenLocals } = require('../utils/tokenLocals')
+const { costForFlashcards } = require('../utils/tokenCosts')
 
 function getProviderMessage(error) {
 	const raw = typeof error?.message === 'string' ? error.message : ''
@@ -180,6 +183,7 @@ async function generateWithAi({ documentText, numCards, titleHint }) {
 }
 
 async function generateFlashcards(req, res) {
+	let chargedTokens = 0
 	try {
 		const { numCards, title, documentId } = req.body || {}
 		let documentText = ''
@@ -202,6 +206,17 @@ async function generateFlashcards(req, res) {
 		const n = clampInt(numCards, { min: 1, max: 50, fallback: 12 })
 		const titleHint = sourceDocumentTitle
 
+		const charged = await debitTokens({
+			userId: req.user._id,
+			cost: costForFlashcards(n),
+			action: 'generate_flashcards',
+		})
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
+		}
+
 		const modelText = await generateWithAi({
 			documentText,
 			numCards: n,
@@ -210,11 +225,33 @@ async function generateFlashcards(req, res) {
 
 		const parsed = extractJson(modelText)
 		if (!parsed) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (generate_flashcards invalid JSON):', e)
+				}
+			}
 			return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
 		}
 
 		const validated = validateCardsPayload(parsed, { numCards: n })
 		if (!validated.ok) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (generate_flashcards invalid payload):', e)
+				}
+			}
 			return res.status(502).json({ message: validated.message || 'AI returned an invalid flashcard set.' })
 		}
 
@@ -238,6 +275,23 @@ async function generateFlashcards(req, res) {
 		const created = await Flashcard.insertMany(docs)
 		return res.status(201).json({ flashcards: created })
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (generate_flashcards):', e)
+			}
+		}
+
+		const insufficientStatus = Number(error?.status)
+		if (insufficientStatus === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
+
 		const msg = String(error?.message || '')
 		if (msg.includes('GROQ_API_KEY')) {
 			return res.status(500).json({ message: 'Server misconfigured: GROQ_API_KEY is missing' })

@@ -5,6 +5,9 @@ const Document = require('../models/document.model')
 const { getDocumentTextForUser } = require('../services/documentText.service')
 const { buildStratifiedSample } = require('../services/textSampling.service')
 const { logActivity } = require('../utils/activity')
+const { debitTokens, creditTokens } = require('../services/tokenLedger.service')
+const { setTokenLocals } = require('../utils/tokenLocals')
+const { costForQuiz } = require('../utils/tokenCosts')
 const {
 	chooseDifficultyForTopic,
 	updateTopicProgressFromAttempt,
@@ -194,6 +197,7 @@ async function generateWithAi({ documentText, numQuestions, titleHint, targetDif
 }
 
 async function generateQuiz(req, res) {
+	let chargedTokens = 0
 	try {
 		const { numQuestions, title, documentId } = req.body || {}
 		let documentText = ''
@@ -217,6 +221,17 @@ async function generateQuiz(req, res) {
 		const titleHint = sourceDocumentTitle
 		const topic = titleHint || 'General'
 
+		const charged = await debitTokens({
+			userId: req.user._id,
+			cost: costForQuiz(n),
+			action: 'generate_quiz',
+		})
+		chargedTokens = charged.tokensCost
+		if (charged.user) {
+			req.user = charged.user
+			setTokenLocals(res, charged.user)
+		}
+
 		const personalization = await chooseDifficultyForTopic({
 			userId: req.user._id,
 			topic,
@@ -231,6 +246,17 @@ async function generateQuiz(req, res) {
 
 		const parsed = extractJson(modelText)
 		if (!parsed) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (generate_quiz invalid JSON):', e)
+				}
+			}
 			return res.status(502).json({ message: 'AI returned an invalid format. Try again.' })
 		}
 
@@ -239,6 +265,17 @@ async function generateQuiz(req, res) {
 			defaultDifficulty: personalization.targetDifficulty,
 		})
 		if (!validated.ok) {
+			if (chargedTokens > 0) {
+				try {
+					const refunded = await creditTokens({ userId: req.user._id, cost: chargedTokens })
+					if (refunded) {
+						req.user = refunded
+						setTokenLocals(res, refunded)
+					}
+				} catch (e) {
+					console.warn('[tokens] Refund failed (generate_quiz invalid payload):', e)
+				}
+			}
 			return res.status(502).json({ message: validated.message || 'AI returned an invalid quiz.' })
 		}
 
@@ -263,11 +300,28 @@ async function generateQuiz(req, res) {
 			},
 		})
 	} catch (error) {
+		if (chargedTokens > 0) {
+			try {
+				const refunded = await creditTokens({ userId: req.user?._id, cost: chargedTokens })
+				if (refunded) {
+					req.user = refunded
+					setTokenLocals(res, refunded)
+				}
+			} catch (e) {
+				console.warn('[tokens] Refund failed (generate_quiz):', e)
+			}
+		}
+
+		const status = Number(error?.status)
+		if (status === 402 && error?.data) {
+			return res.status(402).json(error.data)
+		}
+
 		const msg = String(error?.message || '')
 		if (msg.includes('GROQ_API_KEY')) {
 			return res.status(500).json({ message: 'Server misconfigured: GROQ_API_KEY is missing' })
 		}
-		const status = Number(error?.status)
+		
 		if (Number.isInteger(status) && status >= 400 && status < 600) {
 			const providerMsg = stripUpgradeLink(getProviderMessage(error))
 			const retryAfterSeconds = status === 429 ? extractRetryAfterSeconds(providerMsg) : undefined

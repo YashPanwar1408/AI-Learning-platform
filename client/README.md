@@ -1,33 +1,24 @@
 # AI Learning Platform — Frontend (Client)
 
-This folder contains the **React + TypeScript** frontend for the AI Learning Platform (part of a **MERN stack** app).
+This folder contains the **React + TypeScript** frontend for the AI Learning Platform.
 
----
+The client:
 
-## Overview
-
-The frontend provides a premium dashboard-style learning UI with:
-
-- Documents workspace (upload + work with learning content)
-- AI chat experience
-- Quizzes + flashcards practice flows
-- Analytics & progress visualizations
-- Light/Dark theme toggle
-
-The app talks to the backend REST API (default dev base URL: `http://localhost:5000`).
+- talks to the backend REST API (`/api/*`)
+- opens **Razorpay Checkout** for token purchases
+- shows and auto-updates the user’s **token balance** while using AI features
 
 ---
 
 ## Tech stack
 
-- React 19
-- TypeScript
+- React + TypeScript
 - Vite
 - Tailwind CSS
-- Axios (API)
+- Axios
 - Recharts (charts)
 - Framer Motion (transitions)
-- KaTeX + Markdown (math/markdown rendering)
+- KaTeX + Markdown (math + markdown rendering)
 - lucide-react (icons)
 
 ---
@@ -42,19 +33,20 @@ npm install
 
 ### 2) Configure environment
 
-Create `client/.env` (optional):
+Create `client/.env`:
 
 ```env
-# Backend base URL
+# Backend base URL (optional)
 VITE_API_URL=http://localhost:5000
+
+# Razorpay public key (safe to expose)
+VITE_RAZORPAY_KEY_ID=rzp_test_...
 ```
 
 If `VITE_API_URL` is not set, the app will:
 
-- In dev: assume backend runs on port `5000` on the same hostname
-- In prod: use same-origin (`window.location.origin`)
-
-See `src/lib/api.ts`.
+- in dev: assume backend runs on port `5000` on the same hostname
+- in prod: use same-origin (`window.location.origin`)
 
 ### 3) Run dev server
 
@@ -62,7 +54,35 @@ See `src/lib/api.ts`.
 npm run dev
 ```
 
-Then open the URL printed by Vite (commonly `http://localhost:5173`).
+---
+
+## Token balance UI (auto-sync)
+
+The backend appends `tokensRemaining` (and optionally `plan`, `totalTokensUsed`) to JSON **object** responses when a request debited/refunded tokens.
+
+The client keeps the Navbar token badge in sync by:
+
+- reading `tokensRemaining` from responses in an Axios **response interceptor** (`src/lib/api.ts`)
+- updating local auth state + broadcasting an auth update event (`src/lib/authStorage.ts`)
+- listening to that event inside `AuthProvider` (`src/context/AuthContext.tsx`)
+
+This means the UI updates immediately after:
+
+- chat messages
+- summary/explain/study-plan
+- quiz generation
+- flashcard generation
+- knowledge graph / practice lab / performance analysis
+
+---
+
+## Payments (Razorpay)
+
+The Pricing page:
+
+1. calls `POST /api/payment/create-order` (backend creates a Razorpay order)
+2. opens Razorpay Checkout using `VITE_RAZORPAY_KEY_ID`
+3. on success, calls `POST /api/payment/verify` so the backend can verify the HMAC signature and credit tokens
 
 ---
 
@@ -70,75 +90,18 @@ Then open the URL printed by Vite (commonly `http://localhost:5173`).
 
 - `npm run dev` — start Vite dev server
 - `npm run build` — typecheck + production build
-- `npm run preview` — preview production build locally
-- `npm run lint` — lint the project
-
----
-
-## Project structure
-
-- `src/pages/` — route-level pages (Dashboard, Analytics, Documents, Quiz, Flashcards, etc.)
-- `src/components/`
-  - `layout/` — `AppLayout`, `Navbar`, `Sidebar`, `ThemeSwitcher/ColorModeToggle`
-  - `document/` — document workspace modules (chat/quizzes/flashcards/content)
-  - `ui/` — reusable UI primitives (button, card, modal, inputs, skeleton)
-- `src/context/` — app-wide contexts (Auth)
-- `src/lib/` — shared logic (API client, auth storage, analytics hooks/events, theme helpers)
-- `src/routes/` — routing utilities (e.g., `RequireAuth`)
-
----
-
-## API integration
-
-The Axios instance is created in `src/lib/api.ts`.
-
-- Automatically attaches `Authorization: Bearer <token>` for authenticated requests
-- Base URL comes from `VITE_API_URL` or dev/prod defaults
-
-Auth persistence is handled via `src/lib/authStorage.ts`.
-
----
-
-## Theming (Light/Dark)
-
-The theme uses the common “`html.dark` class” approach:
-
-- Adds/removes `dark` class on the `<html>` element
-- Persists choice in localStorage
-
-Files:
-
-- `src/lib/colorMode.ts`
-- `src/components/layout/ColorModeToggle.tsx`
-
----
-
-## Analytics refresh behavior
-
-Analytics UI refreshes when key user actions happen (uploads, quiz submissions, flashcard reviews) using a simple invalidation event.
-
-Files:
-
-- `src/lib/analyticsEvents.ts`
-- `src/lib/useAnalytics.ts`
-
----
-
-## Build & deployment
-
-- Build output is produced in `dist/`.
-- For SPA hosting, configure rewrites so all routes serve `index.html`.
-- Set `VITE_API_URL` to your deployed backend URL (unless same-origin).
+- `npm run preview` — preview production build
+- `npm run lint` — lint
 
 ---
 
 ## Troubleshooting
 
+### “Missing VITE_RAZORPAY_KEY_ID”
+
+Set `VITE_RAZORPAY_KEY_ID` in `client/.env` and restart the dev server.
+
 ### Requests going to the wrong backend
 
-- Confirm backend is running on port `5000`.
-- Set `VITE_API_URL` explicitly.
-
-### CORS errors
-
-- Ensure the backend CORS config allows your frontend origin.
+- confirm backend is running on port `5000`
+- set `VITE_API_URL` explicitly

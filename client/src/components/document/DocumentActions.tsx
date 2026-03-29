@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
@@ -65,8 +64,6 @@ function useCooldownLabel(untilMs: number | null) {
 }
 
 export function DocumentActions({ documentId }: Props) {
-	const navigate = useNavigate()
-
 	const [activeModal, setActiveModal] = useState<null | 'summary' | 'explain' | 'plan'>(null)
 
 	const [summary, setSummary] = useState<string>('')
@@ -77,16 +74,13 @@ export function DocumentActions({ documentId }: Props) {
 	const [isSummaryLoading, setIsSummaryLoading] = useState(false)
 	const [isExplainLoading, setIsExplainLoading] = useState(false)
 	const [isPlanLoading, setIsPlanLoading] = useState(false)
-	const [isCourseLoading, setIsCourseLoading] = useState(false)
 	const [summaryCooldownUntil, setSummaryCooldownUntil] = useState<number | null>(null)
 	const [explainCooldownUntil, setExplainCooldownUntil] = useState<number | null>(null)
 	const [planCooldownUntil, setPlanCooldownUntil] = useState<number | null>(null)
-	const [courseCooldownUntil, setCourseCooldownUntil] = useState<number | null>(null)
 
 	const summaryCooldown = useCooldownLabel(summaryCooldownUntil)
 	const explainCooldown = useCooldownLabel(explainCooldownUntil)
 	const planCooldown = useCooldownLabel(planCooldownUntil)
-	const courseCooldown = useCooldownLabel(courseCooldownUntil)
 
 	const canExplain = useMemo(() => topic.trim().length > 0 && !isExplainLoading && !explainCooldown.isCoolingDown, [topic, isExplainLoading, explainCooldown.isCoolingDown])
 	const normalizedSummary = useMemo(() => normalizeMarkdownForDisplay(summary), [summary])
@@ -150,23 +144,6 @@ export function DocumentActions({ documentId }: Props) {
 		}
 	}
 
-	async function onCourse() {
-		setError(null)
-		setIsCourseLoading(true)
-		try {
-			const res = await api.post('/api/ai/course', { documentId })
-			const courseId = (res.data as { courseId?: unknown })?.courseId
-			if (typeof courseId !== 'string' || !courseId.trim()) throw new Error('Invalid course returned')
-			navigate(`/courses/${courseId}`)
-		} catch (e) {
-			const retry = getRetryAfterSeconds(e)
-			if (retry) setCourseCooldownUntil(Date.now() + retry * 1000)
-			setError(getErrorMessage(e))
-		} finally {
-			setIsCourseLoading(false)
-		}
-	}
-
 	return (
 		<div className="space-y-4">
 			<Modal
@@ -195,23 +172,25 @@ export function DocumentActions({ documentId }: Props) {
 					</div>
 				) : null}
 				{activeModal === 'plan' && studyPlan ? (
-					<div className="space-y-3">
-						{studyPlan.study_plan.map((s, idx) => (
-							<div key={idx} className="rounded-lg border border-border bg-background p-3">
-								<p className="text-sm font-medium">{s.stage}</p>
-								<p className="mt-1 text-xs text-muted-foreground">
-									{s.difficulty} • {s.estimated_time} min
-								</p>
-								<p className="mt-2 text-sm">{s.description}</p>
-								{s.topics?.length ? (
-									<ul className="mt-2 list-disc pl-5 text-sm">
-										{s.topics.map((t, tIdx) => (
-											<li key={tIdx}>{t}</li>
-										))}
-									</ul>
-								) : null}
-							</div>
-						))}
+					<div className="max-h-[min(70vh,520px)] overflow-y-auto pr-2">
+						<div className="space-y-3">
+							{studyPlan.study_plan.map((s, idx) => (
+								<div key={idx} className="rounded-lg border border-border bg-background p-3">
+									<p className="text-sm font-medium">{s.stage}</p>
+									<p className="mt-1 text-xs text-muted-foreground">
+										{s.difficulty} • {s.estimated_time} min
+									</p>
+									<p className="mt-2 text-sm">{s.description}</p>
+									{s.topics?.length ? (
+										<ul className="mt-2 list-disc pl-5 text-sm">
+											{s.topics.map((t, tIdx) => (
+												<li key={tIdx}>{t}</li>
+											))}
+										</ul>
+									) : null}
+								</div>
+							))}
+						</div>
 					</div>
 				) : null}
 			</Modal>
@@ -253,18 +232,6 @@ export function DocumentActions({ documentId }: Props) {
 				<CardFooter className="justify-end">
 					<Button type="button" onClick={onStudyPlan} disabled={isPlanLoading || planCooldown.isCoolingDown}>
 						{isPlanLoading ? 'Generating…' : planCooldown.isCoolingDown ? `Try again in ${planCooldown.remainingSeconds}s` : 'Generate plan'}
-					</Button>
-				</CardFooter>
-			</Card>
-
-			<Card>
-				<CardHeader>
-					<CardTitle>Course Generator</CardTitle>
-					<CardDescription>Convert this document into a structured course.</CardDescription>
-				</CardHeader>
-				<CardFooter className="justify-end">
-					<Button type="button" onClick={onCourse} disabled={isCourseLoading || courseCooldown.isCoolingDown}>
-						{isCourseLoading ? 'Generating…' : courseCooldown.isCoolingDown ? `Try again in ${courseCooldown.remainingSeconds}s` : 'Generate course'}
 					</Button>
 				</CardFooter>
 			</Card>
